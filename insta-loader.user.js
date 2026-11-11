@@ -545,7 +545,20 @@
     throw new Error('This media item could not be identified. Let it finish loading and try again.');
   }
 
+  // Once a Story's identity and sources have been captured synchronously, the
+  // job owns that item. Autoplay may replace its DOM or navigate to another
+  // Story; neither should discard an already requested download.
+  function captureStorySources(ctx, signal) {
+    assertCurrent(ctx, signal);
+    if (ctx.route.kind !== 'story') return;
+    ctx.storySources = {
+      displayed: [ctx.element.currentSrc, ctx.element.src, ctx.element.poster].map(mediaKey).filter(Boolean),
+      variants: srcsetVariants(ctx.element),
+    };
+  }
+
   function assertCurrent(ctx, signal, checkItem = true) {
+    if (ctx.storySources && !signal.aborted) return;
     if (signal.aborted || location.href !== ctx.page || !ctx.element.isConnected
       || (checkItem && (fingerprint(ctx.element) !== ctx.fingerprint || !visibleRect(ctx.element)))) {
       throw new Error('The selected media changed. Click the action again for the new item.');
@@ -634,10 +647,10 @@
 
   async function prepareItem(item, ctx, index, selectedIndex, signal) {
     const variants = [...item.variants];
-    const displayedURLs = [ctx.element.currentSrc, ctx.element.src, ctx.element.poster].map(mediaKey).filter(Boolean);
+    const displayedURLs = ctx.storySources?.displayed || [ctx.element.currentSrc, ctx.element.src, ctx.element.poster].map(mediaKey).filter(Boolean);
     const ownsElement = (ctx.itemIds || []).includes(item.id?.split('_')[0])
       || [...item.variants.map(v => v.url), ...item.posters].some(url => displayedURLs.includes(mediaKey(url)));
-    if (index === selectedIndex && ctx.kind === item.kind && ownsElement) variants.push(...srcsetVariants(ctx.element));
+    if (index === selectedIndex && ctx.kind === item.kind && ownsElement) variants.push(...(ctx.storySources?.variants || srcsetVariants(ctx.element)));
     try {
       return await prepareVariants(variants, async variant => {
         assertCurrent(ctx, signal);
@@ -742,7 +755,7 @@
         let watch;
         let started = 0;
         try {
-          const ctx = entry.ctx;
+          const ctx = { ...entry.ctx };
           assertCurrent(ctx, signal);
           const current = mediaContexts(mediaElements).find(value => value.element === ctx.element);
           if (!current || current.route.key !== ctx.route.key) throw new Error('The selected media changed. Click the action again for the new item.');
@@ -751,11 +764,12 @@
             try { assertCurrent(ctx, signal); } catch { jobController?.abort(); }
           }, 250);
           say('Finding this post’s best available media…');
-          const record = await resolveRecord(ctx, signal);
+          const record = resolveRecord(ctx, signal);
           const all = button.dataset.action === 'all';
           // Bulk actions also require proof that this toolbar's media belongs to
           // the resolved post. The page route alone does not establish ownership.
           const selectedIndex = currentIndex(record, ctx);
+          captureStorySources(ctx, signal);
           const indexes = all ? record.items.map((_, i) => i) : [selectedIndex];
           if (all && (!record.complete || record.count !== record.items.length || record.items.some(i => !i.variants.length))) {
             throw new Error('Instagram has not exposed every item in this post. No bulk download was started. Reload the post and try again.');
@@ -796,18 +810,21 @@
     function refresh() {
       frame = 0;
       for (const element of mediaElements) if (!element.isConnected) mediaElements.delete(element);
+      // Keep the working toolbar and its status while the Story viewer advances.
+      // Other navigation may remove the toolbar, but not the captured download.
+      if (activeContext?.storySources && parseRoute(location.href).kind === 'story') return;
       const contexts = mediaContexts(mediaElements);
       const current = new Set(contexts.map(ctx => ctx.element));
       for (const [element, entry] of entries) {
         if (current.has(element)) continue;
-        if (activeContext?.element === element) jobController?.abort();
+        if (activeContext?.element === element && !activeContext.storySources) jobController?.abort();
         entry.controller.abort(); entry.wrapper.remove(); entries.delete(element);
       }
       for (const ctx of contexts) {
         const entry = entries.get(ctx.element) || attach(ctx);
         const changed = ctx.page !== entry.ctx.page || ctx.fingerprint !== entry.ctx.fingerprint || ctx.route.key !== entry.ctx.route.key;
         if (changed) {
-          if (activeContext?.element === ctx.element) jobController?.abort();
+          if (activeContext?.element === ctx.element && !activeContext.storySources) jobController?.abort();
           entry.say('');
         }
         entry.ctx = ctx;
