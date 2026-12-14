@@ -16,12 +16,12 @@ const carousel = children => ({ id: '8000', shortcode: postRoute.token, isSideca
 
 // Only the DOM/fiber surface consumed by the page-context reader is simulated.
 // These tests establish source association, not Safari or media playback support.
-function capture(route, props, tagName = 'VIDEO') {
+function capture(route, props, tagName = 'VIDEO', currentSrc = '') {
   const requestId = 'test-selected-media';
   const output = { tagName: 'SCRIPT', type: 'application/json', textContent: '' };
   const article = { tagName: 'ARTICLE', parentElement: null };
   const element = {
-    tagName,
+    tagName, currentSrc,
     parentElement: article,
     getAttribute: name => name === 'data-insta-loader-read' ? requestId : null,
     __reactFiber$test: props.reduceRight((parent, memoizedProps) => ({ memoizedProps, return: parent }), null),
@@ -43,6 +43,89 @@ function capture(route, props, tagName = 'VIDEO') {
 function capturedRecord(result, route = postRoute) {
   return joinPlayerSources(exactRecords(result.nodes, route)[0], result.playerSources);
 }
+
+const feedURL = mediaURL('feed-photo.jpg?size=large');
+const feedPhoto = { id: '8102_42', image_versions2: { candidates: [{ url: feedURL }, { url: mediaURL('small.jpg') }] } };
+const feedPost = { pk: '8102', code: postRoute.token, media_type: 1, user: { username: 'example' } };
+
+test('a scrolled feed photo joins the displayed URLs to the exact post and owner without embedded JSON', () => {
+  const result = capture(postRoute, [
+    { media$key: { ...feedPhoto, code: postRoute.token } },
+    { queryReference: { ...feedPost, original_width: 4096, original_height: 4096 } },
+    { media: { pk: feedPost.pk } },
+  ], 'IMG', feedURL);
+  const record = capturedRecord(result);
+  assert.equal(record.complete, true);
+  assert.equal(record.owner, 'example');
+  assert.equal(record.items[0].kind, 'image');
+  assert.deepEqual(record.items[0].variants.map(v => [v.url, v.width]), [[feedURL, 0], [mediaURL('small.jpg'), 0]]);
+  assert.ok(result.itemIds.includes('8102'));
+});
+
+test('a split feed carousel binds the photo only to its ordered child, not the cover or missing siblings', () => {
+  const parent = { pk: '8000', code: postRoute.token, media_type: 8 };
+  const result = capture(postRoute, [
+    { media$key: feedPhoto },
+    { media: { pk: '8101' } }, // A stale ancestor still points at the cover.
+    { mediaFragmentKey: { ...parent, user: { username: 'example' } } },
+    { mediaFragmentKey: { ...parent, carousel_media: [{ pk: '8101' }, { pk: '8102' }, { pk: '8103' }] } },
+  ], 'IMG', feedURL);
+  const record = capturedRecord(result);
+  assert.equal(record.owner, 'example');
+  assert.equal(record.count, 3);
+  assert.equal(record.complete, false);
+  assert.deepEqual(record.items.map(item => [item.id, item.variants.length]), [['8101', 0], ['8102', 2], ['8103', 0]]);
+  assert.deepEqual(result.itemIds, ['8102'], 'only the displayed photo may identify the current slide');
+});
+
+test('a matched raw carousel retains its full image and video renditions and its declared count', () => {
+  const result = capture(postRoute, [
+    { media$key: feedPhoto },
+    { queryReference: { pk: '8000', code: postRoute.token, media_type: 8, carousel_media_count: 3, carousel_media: [
+      { pk: '8101', media_type: 2, video_versions: [{ url: mediaURL('video.mp4'), width: 720, height: 900 }] },
+      { pk: '8102', media_type: 1, image_versions2: { candidates: [{ url: feedURL, width: 900, height: 1200 }] } },
+    ] } },
+  ], 'IMG', feedURL);
+  const record = capturedRecord(result);
+  assert.equal(record.count, 3);
+  assert.equal(record.complete, false);
+  assert.deepEqual(record.items.map(item => [item.kind, item.variants[0].width]), [['video', 720], ['image', 900]]);
+});
+
+test('a feed fragment cannot authorize a different source, post, child, or a video poster', () => {
+  for (const [parent, src] of [
+    [feedPost, mediaURL('unrelated.jpg')],
+    [{ ...feedPost, code: 'Other' }, feedURL],
+    [{ ...feedPost, pk: '9999' }, feedURL],
+    [{ ...feedPost, media_type: 2 }, feedURL],
+    [{ ...feedPost, pk: '8000', media_type: 8, carousel_media: [{ pk: '8101' }] }, feedURL],
+  ]) {
+    const result = capture(postRoute, [{ media$key: feedPhoto }, { queryReference: parent }], 'IMG', src);
+    assert.deepEqual(result.nodes, []);
+    assert.match(result.error, /exact post/);
+  }
+});
+
+test('a video poster cannot populate a carousel child that exposes only its ID', () => {
+  const parent = { pk: '8000', code: postRoute.token, media_type: 8, carousel_media: [{ pk: '8101' }, { pk: '8102' }] };
+  const result = capture(postRoute, [
+    { media$key: { ...feedPhoto, media_type: 2 } }, { mediaFragmentKey: parent },
+  ], 'IMG', feedURL);
+  assert.deepEqual(result.nodes, []);
+});
+
+test('a mixed feed carousel matches the active player after moving off a photo', () => {
+  const parent = { pk: '8000', code: postRoute.token, media_type: 8, carousel_media: [{ pk: '8101' }, { pk: '8102' }] };
+  const result = capture(postRoute, [player('8102', 'current'), { mediaFragmentKey: parent }]);
+  const record = capturedRecord(result);
+  assert.equal(record.count, 2);
+  assert.equal(record.complete, false);
+  assert.deepEqual(record.items[0].variants, []);
+  assert.equal(record.items[1].kind, 'video');
+  assert.deepEqual(record.items[1].variants.map(v => v.url), [mediaURL('current.mp4')]);
+  const unrelated = capture(postRoute, [player('9999', 'other'), { mediaFragmentKey: parent }]);
+  assert.deepEqual(unrelated.nodes, []);
+});
 
 test('a popup carousel joins the selected player source to its exact video child only', () => {
   const post = carousel([image('8101'), video('8102'), video('8103')]);

@@ -11,7 +11,7 @@ const url = name => `https://scontent.cdninstagram.com/${name}.jpg`;
 // image validation and download handoff against a small deterministic DOM.
 // This proves action lifecycle behavior, not Instagram/Safari compatibility.
 function harness(kind = 'story') {
-  const downloads = [], requests = [], intervals = new Set(), frames = [];
+  const downloads = [], opened = [], requests = [], intervals = new Set(), frames = [];
   const pageListeners = new Map(), wrappers = [];
   let observer, nextURL = 0, pendingImage;
   const rect = { left: 100, right: 500, top: 0, bottom: 600, width: 400, height: 600 };
@@ -67,13 +67,16 @@ function harness(kind = 'story') {
     getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflow: 'visible', overflowX: 'visible', overflowY: 'visible' }),
     MutationObserver: class { constructor(fn) { observer = fn; } observe() {} disconnect() {} },
     Image: class { constructor() { this.naturalWidth = 1080; this.naturalHeight = 1620; } set src(value) { if (value) pendingImage = this; } },
-    GM: { xmlHttpRequest(options) { requests.push(options); return { abort() { options.onabort(); } }; } },
+    GM: {
+      xmlHttpRequest(options) { requests.push(options); return { abort() { options.onabort(); } }; },
+      openInTab(source) { opened.push(source); },
+    },
   };
   sandbox.window.top = sandbox.window.self = sandbox.window;
   vm.runInNewContext(source, sandbox);
   const wrapper = wrappers.find(value => value.clickHandler);
   return {
-    downloads, requests, wrapper, element, location, buttons,
+    downloads, opened, requests, wrapper, element, location, buttons,
     click(action = 'download') {
       const button = buttons.find(b => b.dataset.action === action);
       return wrapper.clickHandler({ target: { closest: () => button }, stopPropagation() {}, preventDefault() {} });
@@ -91,11 +94,40 @@ function harness(kind = 'story') {
       requests.at(-1).onload({ status: 200, finalUrl: requests.at(-1).url,
         response: Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]).buffer });
     },
-    decode() { assert.ok(pendingImage); pendingImage.onload(); },
+    decode(width = 1080, height = 1620) {
+      assert.ok(pendingImage);
+      pendingImage.naturalWidth = width; pendingImage.naturalHeight = height;
+      pendingImage.onload();
+    },
     hide() { for (const fn of pageListeners.get('pagehide') || []) fn(); },
   };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+for (const action of ['download', 'open', 'all']) {
+  test(`post ${action} accepts a readable photo narrower than advertised and reports its actual size`, async t => {
+    const h = harness('post');
+    t.after(() => h.hide());
+    const job = h.click(action);
+    h.respond(); await tick(); h.decode(720, 1080); await job;
+    assert.deepEqual(h.requests.map(r => r.url), [url('original')]);
+    assert.deepEqual(h.downloads, action === 'open' ? [] : ['example-PostOne-01.jpg']);
+    assert.deepEqual(h.opened, action === 'open' ? [url('original')] : []);
+    assert.match(h.wrapper.status.textContent, /720 × 1080/);
+    assert.equal(h.wrapper.status.dataset.error, 'false');
+  });
+}
+
+test('a photo without usable decoded dimensions is not opened or downloaded', async t => {
+  const h = harness('post');
+  t.after(() => h.hide());
+  const job = h.click('open');
+  h.respond(); await tick(); h.decode(1080, 0); await job;
+  assert.deepEqual(h.opened, []);
+  assert.deepEqual(h.downloads, []);
+  assert.equal(h.wrapper.status.dataset.error, 'true');
+  assert.match(h.wrapper.status.textContent, /dimensions|readable/);
+});
 
 for (const detach of [false, true]) {
   test(`Story download survives autoplay with ${detach ? 'a replaced' : 'a reused'} element`, async t => {

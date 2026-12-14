@@ -1,6 +1,6 @@
 # Insta Loader
 
-**Version 2.0.1** — a standalone Instagram media downloader for Safari on macOS with Tampermonkey.
+**Version 2.1.0** — a standalone Instagram media downloader for Safari on macOS with Tampermonkey.
 
 [`insta-loader.user.js`](./insta-loader.user.js) adds a compact toolbar to visible photos and videos in posts, carousels, Reels, and the current Story. Open the selected file in a new tab, download one item, or save every item in a post. The entire downloader lives in one userscript; using it requires no build step, package installation, or external download service.
 
@@ -48,18 +48,20 @@ Videos without audio download automatically, including during **Download all**, 
 
 ## Media quality
 
-The script reads media data Instagram has already loaded into the page and matches it to the selected post, carousel item, or Story. For videos, it can use a complete file exposed by the matching player, including a player belonging to an exact carousel child; for photos, it also considers the image sources available on the page.
+The script reads media data Instagram has already loaded into the page and matches it to the selected post, carousel item, or Story. When scrolling loads a post without embedded page data, the script can match the displayed photo URL or active video player to the post's exact media ID or ordered carousel child. A single identified slide is enough to open or download that slide, but **Download all** still requires sources for the whole post.
 
-Available files are ranked by resolution, then video bitrate when provided. **Best available** means the highest-ranked complete rendition exposed through those sources. It does not guarantee the creator's original upload or a higher resolution available only through streaming. If that rendition fails, the script reports the problem instead of silently saving a smaller one.
+Available files are ranked by resolution, then video bitrate when provided. **Best available** means the highest-ranked complete rendition exposed through those sources. It does not guarantee the creator's original upload or a higher resolution available only through streaming. If a top-ranked source cannot be retrieved or decoded and no equivalent source works, the script reports the problem instead of silently saving a smaller one.
 
-Dimensions belong to the individual rendition URL, not the parent post or original upload. Duplicate URLs share their explicitly supplied rendition dimensions. A distinct URL without dimensions is fetched and inspected before selection; if it cannot be checked, the action reports that uncertainty instead of assuming the other files are better.
+For photos, advertised dimensions guide which files to check. A readable image that is smaller than advertised stays eligible. The script compares its decoded pixel count with other measured files and checks remaining candidates that could beat it. It opens or saves the selected image without resizing it and reports its actual dimensions.
+
+Dimensions belong to the individual rendition URL, not the parent post or original upload. Duplicate URLs share their explicitly supplied rendition dimensions. The displayed image's size alone does not establish the file's resolution. A distinct URL without dimensions is fetched and inspected before selection; if it cannot be checked, the action reports that uncertainty instead of assuming the other files are better.
 
 Before opening or saving a file, the script checks that:
 
 - The response is a complete file from Instagram's media CDN.
-- An image has a recognized format and can be decoded by the browser.
+- An image has a recognized format and decodes to a nonzero width and height.
 - A video is a complete, non-fragmented MP4 with a usable video track. Its actual audio-track presence is reported, but missing audio does not block the download.
-- Image width and video pixel count are not below the advertised values, when those values are available.
+- A video's pixel count is not below the advertised value, when available.
 
 Video checks inspect the file's container and tracks; they do not guarantee that every codec will play in every browser. The downloader does not re-encode media or combine separate audio and video streams.
 
@@ -79,7 +81,7 @@ A file with audio is preferred over an equivalent file without audio at the same
 | --- | --- |
 | **No toolbar** | Check that Tampermonkey and Insta Loader are enabled and allowed on Instagram. Reload the page and open the actual post, Reel, or Story. |
 | **The item cannot be identified, or no complete file is available** | Let the media finish loading, then retry. Reload the post if needed. Some items expose only streaming sources that this downloader cannot save. |
-| **Not every carousel item is available** | Reload the post and retry **Download all**. It requires the complete set of item sources before starting. |
+| **Not every carousel item is available** | Use **Download** for the current slide, or open the post directly and retry **Download all**. The feed can expose only the current slide's sources. |
 | **A media request fails or times out** | Check Tampermonkey's site permissions, content blockers, and your connection, then retry. |
 | **The selected media changed or the action was cancelled** | Keep the intended item visible and open, then start the action again. |
 | **A saved video has no audio track** | The selected complete file contains no audio. It is downloaded automatically and labeled accordingly; the downloader cannot attach a separate audio stream. |
@@ -93,7 +95,7 @@ node --check insta-loader.user.js
 node --test tests/*.test.cjs
 ```
 
-The regression tests cover rendition dimensions, duplicate URLs, unknown-size source selection, exact player-to-carousel-child association, mixed-carousel order and filenames, MP4 dimension/audio guards, and Story actions across slide changes. Their synthetic MP4 headers do not establish playback compatibility. Syntax and unit tests do not verify Instagram compatibility. Check behavior in Safari with the target userscript manager and inspect the saved files for the correct item, dimensions, playback, audio, and carousel order.
+The regression tests cover overstated photo sizes, duplicate URLs, unknown-size source selection, feed photos and players matched to exact carousel children, mixed-carousel order and filenames, MP4 dimension/audio guards, and Story actions across slide changes. Their synthetic MP4 headers do not establish playback compatibility. Syntax and unit tests do not verify Instagram compatibility. Check behavior in Safari with the target userscript manager and inspect the saved files for the correct item, dimensions, playback, audio, and carousel order.
 
 ## License
 

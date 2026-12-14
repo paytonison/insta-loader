@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { exactRecords, parseRoute, safeFilename, prepareVariants, validateBytes } = require('../insta-loader.user.js');
+const { exactRecords, parseRoute, safeFilename, srcsetVariants, prepareVariants, validateBytes } = require('../insta-loader.user.js');
 
 const route = parseRoute('https://www.instagram.com/example/p/PopupCarousel/?img_index=10');
 const mediaURL = (name) => `https://scontent.cdninstagram.com/${name}`;
@@ -96,6 +96,20 @@ test('a distinct URL without dimensions is inspected and can win at its measured
   assert.deepEqual(calls, [unknown.url], 'the inspected winner should be reused');
 });
 
+test('a density-corrected display size must not let a square crop outrank the actual photo', async () => {
+  const currentSrc = mediaURL('photo.jpg?portrait');
+  const crop = mediaURL('photo.jpg?square');
+  const variants = [currentSrc, crop].map(url => ({ url, width: 0, height: 0, bitrate: 0 }));
+  const displayed = srcsetVariants({ currentSrc, naturalWidth: 936, naturalHeight: 1170 });
+  const calls = [];
+  const result = await prepareVariants([...variants, ...displayed], async variant => {
+    calls.push(variant.url);
+    return { source: variant.url, width: 1080, height: variant.url === currentSrc ? 1350 : 1080 };
+  });
+  assert.equal(result.source, currentSrc);
+  assert.deepEqual(calls, [currentSrc, crop]);
+});
+
 test('a smaller measured URL does not displace a larger advertised rendition', async () => {
   const known = { url: mediaURL('known.jpg'), width: 2561, height: 2049, bitrate: 0 };
   const unknown = { url: mediaURL('unknown.jpg'), width: 0, height: 0, bitrate: 0 };
@@ -106,6 +120,47 @@ test('a smaller measured URL does not displace a larger advertised rendition', a
   });
   assert.equal(result.source, known.url);
   assert.deepEqual(calls, [unknown.url, known.url]);
+});
+
+test('an overstated photo competes at its decoded size against an already measured URL', async () => {
+  const advertised = { url: mediaURL('large.jpg'), width: 2048, height: 2560, bitrate: 0 };
+  const unknown = { url: mediaURL('unknown.jpg'), width: 0, height: 0, bitrate: 0 };
+  const calls = [];
+  const result = await prepareVariants([advertised, unknown], async variant => {
+    calls.push(variant.url);
+    return variant === unknown
+      ? { source: variant.url, width: 1080, height: 1350 }
+      : { source: variant.url, width: 720, height: 900 };
+  });
+  assert.deepEqual(calls, [unknown.url, advertised.url]);
+  assert.equal(result.source, unknown.url);
+});
+
+test('when a photo is smaller than advertised, check rivals that could still beat it', async () => {
+  const variants = [2048, 2048, 1080, 640].map((width, i) => ({
+    url: mediaURL(`photo-${i}.jpg`), width, height: width * 1.25, bitrate: 0,
+  }));
+  const calls = [];
+  const result = await prepareVariants(variants, async variant => {
+    calls.push(variant.url);
+    const width = [720, 900, 1080, 640][variants.indexOf(variant)];
+    return { source: variant.url, width, height: width * 1.25 };
+  });
+  assert.deepEqual(calls, variants.slice(0, 3).map(v => v.url));
+  assert.equal(result.source, variants[2].url);
+  assert.equal(result.width, 1080);
+});
+
+test('keep the largest decoded photo even when every size was overstated', async () => {
+  const variants = [1440, 1080, 720].map(width => ({
+    url: mediaURL(`${width}.jpg`), width, height: width, bitrate: 0,
+  }));
+  const result = await prepareVariants(variants, async variant => {
+    const width = [600, 700, 500][variants.indexOf(variant)];
+    return { source: variant.url, width, height: width };
+  });
+  assert.equal(result.source, variants[1].url);
+  assert.equal(result.width, 700);
 });
 
 test('a scalar alias and an explicit rendition of the same URL are fetched once with explicit dimensions', async () => {
@@ -143,8 +198,8 @@ test('a failed highest advertised rendition does not fall back to a smaller file
     { url: high, width: 2561, height: 2049, bitrate: 0 },
   ], async variant => {
     calls.push(variant.url);
-    throw new Error('The image file is smaller than the rendition Instagram advertised.');
-  }), /smaller/);
+    throw new Error('The downloaded image is not readable.');
+  }), /not readable/);
   assert.deepEqual(calls, [high]);
 });
 

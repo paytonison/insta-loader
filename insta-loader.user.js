@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta Loader
 // @namespace    https://github.com/paytonison/insta-loader
-// @version      2.0.1
+// @version      2.1.0
 // @description  Open current media, download every item in a post, or save the current item at the best available resolution.
 // @author       paytonison
 // @match        https://www.instagram.com/*
@@ -238,9 +238,10 @@
       if (url) variants.push({ url, width, height: Math.round(width * ratio), bitrate: 0 });
     }
     const url = cleanMediaUrl(element.currentSrc || element.src);
+    // The displayed image's natural size can be density-corrected. Without a
+    // rendition descriptor, measure the file rather than ranking that CSS size.
     if (url && !variants.some(v => v.url === url)) variants.push({
-      url, width: element.naturalWidth || element.videoWidth || 0,
-      height: element.naturalHeight || element.videoHeight || 0, bitrate: 0,
+      url, width: element.videoWidth || 0, height: element.videoHeight || 0, bitrate: 0,
     });
     return variants;
   }
@@ -343,7 +344,7 @@
     if (!record) return null;
     // Only combine versions with the same ordered item identities and types.
     // A thumbnail record cannot replace a full video or a carousel child.
-    const versions = candidates.filter(r => r.count === record.count && r.items.length === record.items.length
+    const versions = candidates.filter(r => r !== record && r.count === record.count && r.items.length === record.items.length
       && r.items.every((item, i) => item.id && item.id.split('_')[0] === record.items[i].id?.split('_')[0] && item.kind === record.items[i].kind));
     const items = record.items.map((item, i) => ({
       ...item,
@@ -394,6 +395,7 @@
         const id = idString(value);
         return id && /^\d+(?:_\d+)?$/.test(id) ? id.split('_')[0] : null;
       };
+      const mediaId = node => node && (baseId(own(node, 'id') ? node.id : null) || baseId(own(node, 'pk') ? node.pk : null));
       const matches = node => route.kind === 'post'
         ? ['code', 'shortcode'].some(key => own(node, key) && node[key] === route.token)
         : ['id', 'pk'].some(key => own(node, key) && baseId(node[key]) === route.token);
@@ -421,7 +423,7 @@
         for (const key of ['isVideo', 'isSidecar', 'is_video']) {
           if (own(node, key) && typeof node[key] === 'boolean') result[key] = node[key];
         }
-        for (const key of ['videoDuration', 'video_duration', 'media_type']) {
+        for (const key of ['videoDuration', 'video_duration', 'media_type', 'carousel_media_count']) {
           if (own(node, key) && typeof node[key] === 'number' && Number.isFinite(node[key])) result[key] = node[key];
         }
         if (own(node, 'owner') && node.owner && typeof node.owner.username === 'string') result.owner = { username: node.owner.username };
@@ -436,17 +438,21 @@
         const rawVideos = resources(node.video_versions, ['url', 'width', 'height', 'bitrate']);
         if (rawImages) result.image_versions2 = { candidates: rawImages };
         if (rawVideos) result.video_versions = rawVideos;
-        if (includeChildren && Array.isArray(node.sidecarChildren)) {
-          result.sidecarChildren = node.sidecarChildren.map(child => child && typeof child === 'object' && !Array.isArray(child) ? copyNode(child, false) : {});
+        if (includeChildren) {
+          for (const key of ['sidecarChildren', 'carousel_media']) {
+            if (Array.isArray(node[key])) result[key] = node[key].map(child => child && typeof child === 'object' && !Array.isArray(child) ? copyNode(child, false) : {});
+          }
         }
         return result;
       }
       const nodes = [];
-      const itemIds = [];
+      const itemIds = new Set();
       const seenNodes = new WeakSet();
-      const seenIds = new Set();
       const seenFibers = new WeakSet();
       const progressiveSources = new Map();
+      const photoURL = route.kind === 'post' && element.tagName === 'IMG' && (element.currentSrc || element.src);
+      const feedPosts = new Set();
+      let photo;
       let hasFiber = false;
       // Feed video portals can have a global playback fiber while their nearby
       // DOM container still belongs to the post. Stay within that media article.
@@ -458,10 +464,22 @@
           seenFibers.add(fiber); hasFiber = true;
           const props = fiber.memoizedProps;
           if (!props || typeof props !== 'object') continue;
+          // Scrolled-in posts may have no embedded JSON. Ancestors carry the
+          // post code and ordered IDs separately from the displayed media.
+          if (photoURL && !photo) {
+            const fragment = props.media$key;
+            const candidates = fragment?.image_versions2?.candidates;
+            if (mediaId(fragment) && Array.isArray(candidates) && candidates.some(v => v?.url === photoURL)) photo = fragment;
+          }
+          if (route.kind === 'post') {
+            for (const post of [props.queryReference, props.mediaFragmentKey]) {
+              if ((post?.media_type === 8 || (photoURL && post?.media_type === 1)) && matches(post)) feedPosts.add(post);
+            }
+          }
           // The Reels feed supplies complete files on the player separately
           // from its media record. Read only that implementation, never streams.
           const playerId = element.tagName === 'VIDEO' && own(props, 'videoFBID') ? baseId(props.videoFBID) : null;
-          if (playerId && !seenIds.has(playerId)) { seenIds.add(playerId); itemIds.push(playerId); }
+          if (playerId) itemIds.add(playerId);
           if (playerId && Array.isArray(props.implementations)) {
             for (const implementation of props.implementations) {
               if (implementation?.typename !== 'VideoPlayerProgressiveImplementation') continue;
@@ -477,8 +495,8 @@
             if (!own(props, key)) continue;
             const node = props[key];
             if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
-            const id = baseId(own(node, 'id') ? node.id : null) || baseId(own(node, 'pk') ? node.pk : null);
-            if (id && !seenIds.has(id)) { seenIds.add(id); itemIds.push(id); }
+            const id = mediaId(node);
+            if (id) itemIds.add(id);
             if (matches(node) && !seenNodes.has(node)) { seenNodes.add(node); nodes.push(copyNode(node, true)); }
           }
         }
@@ -487,10 +505,35 @@
         if (source.tagName === 'ARTICLE') break;
       }
       if (!hasFiber) { fail('Instagram has not exposed the selected media data yet.'); return; }
+      // Only an exact displayed URL or a single identified player can supply a
+      // fragment. Leave other children incomplete rather than inventing URLs.
+      const selectedId = mediaId(photo) || (progressiveSources.size === 1 ? progressiveSources.keys().next().value : null);
+      for (const post of feedPosts) {
+        if (!selectedId) break;
+        const record = copyNode(post, true);
+        const item = record.media_type === 8
+          ? record.carousel_media?.find(child => mediaId(child) === selectedId)
+          : record;
+        if (!item || mediaId(item) !== selectedId) continue;
+        if (photo) {
+          if (item === record && (photo.code || photo.shortcode) && !matches(photo)) continue;
+          if ([photo, item].some(node => node.media_type === 2 || node.isVideo || node.is_video || node.video_versions?.length)) continue;
+          if (!item.image_versions2?.candidates?.length) item.image_versions2 = copyNode(photo, false).image_versions2;
+        }
+        if (!record.user && mediaId(post)) {
+          const owner = [...feedPosts].find(p => mediaId(p) === mediaId(post) && typeof p.user?.username === 'string');
+          if (owner) record.user = { username: owner.user.username };
+        }
+        // currentIndex must not prefer a previous slide's ancestor ID over
+        // the source just matched to this post.
+        itemIds.clear();
+        itemIds.add(selectedId);
+        nodes.push(record);
+      }
       // Portal players may expose an exact video ID without the post record.
       // Join these sources after reading the route-matched embedded page data.
       const playerSources = [...progressiveSources].map(([id, sources]) => ({ id, urls: [...(sources.hd.size ? sources.hd : sources.sd)] }));
-      publish({ nodes, itemIds, playerSources,
+      publish({ nodes, itemIds: [...itemIds], playerSources,
         ...(!nodes.length ? { error: 'The displayed data does not identify this exact post or Story.' } : {}) });
     } catch {
       fail('The selected media metadata could not be read. Let it finish loading and try again.');
@@ -603,46 +646,48 @@
         if (signal.aborted) return abort();
         img.src = url;
       });
-      if (variant.width && img.naturalWidth < variant.width) throw new Error('The image file is smaller than the rendition Instagram advertised.');
+      if (!img.naturalWidth || !img.naturalHeight) throw new Error('The downloaded image has no usable dimensions.');
       return { blob, ext, width: img.naturalWidth, height: img.naturalHeight };
     } finally { URL.revokeObjectURL(url); }
   }
 
   async function prepareVariants(variants, fetchVariant) {
-    const compare = (a, b) => b.width * b.height - a.width * a.height || b.bitrate - a.bitrate;
+    const compare = (a, b) => b.width * b.height - a.width * a.height || (b.bitrate || 0) - (a.bitrate || 0);
     const ranked = [...variants].sort(compare)
       .filter((v, i, all) => all.findIndex(other => other.url === v.url) === i);
-    // Inspect distinct sources without dimensions before ranking them. Keep
-    // only the best measured file, preferring audio when quality is equal.
-    let measured = null;
-    for (const variant of ranked.filter(v => !v.width || !v.height)) {
-      let prepared;
-      try { prepared = await fetchVariant(variant); }
-      catch (error) { throw new Error(`A source without rendition dimensions could not be checked: ${error.message}`); }
+    let best = null;
+    async function measure(variant) {
+      const prepared = await fetchVariant(variant);
       const size = { width: prepared.width, height: prepared.height, bitrate: variant.bitrate };
-      if (!measured || compare(size, measured.size) < 0
-        || (compare(size, measured.size) === 0 && prepared.hasAudio && !measured.prepared.hasAudio)) measured = { size, prepared };
+      if (!best || compare(size, best.size) < 0
+        || (compare(size, best.size) === 0 && prepared.hasAudio && !best.prepared.hasAudio)) best = { size, prepared };
     }
+    for (const variant of ranked.filter(v => !v.width || !v.height)) {
+      try { await measure(variant); }
+      catch (error) { throw new Error(`A source without rendition dimensions could not be checked: ${error.message}`); }
+    }
+    // Photo dimensions are hints, not a minimum. If the file decodes smaller,
+    // keep it in contention and check any remaining ranks that could beat it.
     const known = ranked.filter(v => v.width && v.height);
-    if (measured && (!known.length || compare(measured.size, known[0]) < 0)) return measured.prepared;
-    if (!known.length) throw new Error('Instagram has exposed only a preview or a streaming source, not a complete file.');
-    // An equivalent file with audio wins over a silent file. Silence is never
-    // a download error, and a failed larger rendition cannot select a smaller one.
-    let selected = measured && compare(measured.size, known[0]) === 0 ? measured.prepared : null;
-    if (selected && selected.hasAudio !== false) return selected;
-    let failure;
-    for (const variant of known.filter(v => compare(v, known[0]) === 0).slice(0, 4)) {
-      try {
-        const prepared = await fetchVariant(variant);
-        const pixels = prepared.width * prepared.height;
-        const selectedPixels = selected ? selected.width * selected.height : 0;
-        if (!selected || pixels > selectedPixels
-          || (pixels === selectedPixels && prepared.hasAudio && !selected.hasAudio)) selected = prepared;
-        if (selected.hasAudio !== false) return selected;
-      } catch (error) { failure = error; }
+    for (let i = 0; i < known.length;) {
+      const start = i;
+      const top = known[i++];
+      const order = best ? compare(best.size, top) : 1;
+      if (order < 0 || (order === 0 && best.prepared.hasAudio !== false)) break;
+      while (i < known.length && compare(known[i], top) === 0) i++;
+      let checked = order === 0, failure;
+      for (const variant of known.slice(start, Math.min(i, start + 4))) {
+        try {
+          await measure(variant);
+          checked = true;
+          if (best.prepared.hasAudio !== false && compare(best.size, top) <= 0) return best.prepared;
+        } catch (error) { failure = error; }
+      }
+      // A failed request is not evidence that this rank was overstated.
+      if (!checked) throw failure;
     }
-    if (selected) return selected;
-    throw failure;
+    if (!best) throw new Error('Instagram has exposed only a preview or a streaming source, not a complete file.');
+    return best.prepared;
   }
 
   async function prepareItem(item, ctx, index, selectedIndex, signal) {
