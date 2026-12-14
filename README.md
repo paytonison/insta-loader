@@ -29,7 +29,7 @@ Each visible feed post can have its own toolbar. Controls follow the media as yo
 
 For a single-item post, Reel, or Story, **Download all** saves one file. Story actions apply to the **currently open Story item**; they do not download an account's entire Story sequence.
 
-Keep the selected media open and visible until the action finishes. Changing items, navigating away, or scrolling it out of view can cancel the action. Only one action runs at a time, and the other buttons are disabled while it is working.
+For posts and Reels, keep the selected media open and visible until the action finishes. Changing items, navigating away, or scrolling it out of view can cancel those actions. Story actions capture the selected item and its sources when clicked, so autoplay or in-page navigation can continue while that original item downloads. Closing or reloading the page still cancels unfinished requests. Only one action runs at a time, and the other buttons are disabled while it is working.
 
 ### Saving files
 
@@ -93,7 +93,7 @@ node --check insta-loader.user.js
 node --test tests/*.test.cjs
 ```
 
-The regression tests cover rendition dimensions, duplicate URLs, unknown-size source selection, exact player-to-carousel-child association, mixed-carousel order and filenames, and MP4 dimension/audio guards. Their synthetic MP4 headers do not establish playback compatibility. Syntax and unit tests do not verify Instagram compatibility. Check behavior in Safari with the target userscript manager and inspect the saved files for the correct item, dimensions, playback, audio, and carousel order.
+The regression tests cover rendition dimensions, duplicate URLs, unknown-size source selection, exact player-to-carousel-child association, mixed-carousel order and filenames, MP4 dimension/audio guards, and Story actions across slide changes. Their synthetic MP4 headers do not establish playback compatibility. Syntax and unit tests do not verify Instagram compatibility. Check behavior in Safari with the target userscript manager and inspect the saved files for the correct item, dimensions, playback, audio, and carousel order.
 
 ## License
 
